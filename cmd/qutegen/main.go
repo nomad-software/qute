@@ -12,15 +12,66 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 func main() {
 	root := flag.String("root", ".", "repository root")
+	cOut := flag.String("c-out", "", "if set, emit standalone C11/C++ shims into this directory")
+	lumenOut := flag.String("lumen-out", "", "if set, emit Lumen bindings into this directory")
+	onlyMods := flag.String("modules", "", "optional comma-separated module filter for -c-out/-lumen-out")
 	flag.Parse()
+	if *cOut != "" || *lumenOut != "" {
+		if err := runExternal(*root, *cOut, *lumenOut, *onlyMods); err != nil {
+			fmt.Fprintln(os.Stderr, "qutegen:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(*root); err != nil {
 		fmt.Fprintln(os.Stderr, "qutegen:", err)
 		os.Exit(1)
 	}
+}
+
+func runExternal(root, cOut, lumenOut, onlyMods string) error {
+	g, err := load(root)
+	if err != nil {
+		return err
+	}
+	mods := g.modules
+	if onlyMods != "" {
+		want := map[string]bool{}
+		for _, p := range strings.Split(onlyMods, ",") {
+			p = strings.TrimSpace(p)
+			if p != "" {
+				want[p] = true
+			}
+		}
+		var filtered []*Module
+		for _, m := range g.modules {
+			if want[m.Pkg] || want[m.Name] {
+				filtered = append(filtered, m)
+			}
+		}
+		if len(filtered) == 0 {
+			return fmt.Errorf("no modules matched %q", onlyMods)
+		}
+		mods = filtered
+	}
+	if cOut != "" {
+		if err := g.emitAllC(cOut, mods); err != nil {
+			return err
+		}
+		fmt.Printf("qutegen: emitted C shims for %d module(s) to %s\n", len(mods), cOut)
+	}
+	if lumenOut != "" {
+		if err := g.emitAllLumen(lumenOut, mods); err != nil {
+			return err
+		}
+		fmt.Printf("qutegen: emitted Lumen bindings for %d module(s) to %s\n", len(mods), lumenOut)
+	}
+	return nil
 }
 
 func run(root string) error {
