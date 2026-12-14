@@ -113,6 +113,20 @@ func lmFnIdent(s string) string {
 	return s
 }
 
+func lmCtorName(className, goName string) string {
+	if rest, ok := strings.CutPrefix(goName, "New"+className); ok {
+		return "new" + rest
+	}
+	return goName
+}
+
+func lmStaticName(className, goName string) string {
+	if rest, ok := strings.CutPrefix(goName, className); ok && rest != "" {
+		return rest
+	}
+	return goName
+}
+
 func lmParamIdent(s string, idx int) string {
 	if s == "" {
 		return fmt.Sprintf("a%d", idx)
@@ -319,9 +333,7 @@ func (g *Gen) emitLumenTypes(m *Module, b *buf) {
 			b.p("pub struct %s {", c.Name)
 			b.p("    pub h: rt.Handle,")
 			b.p("}")
-			nullFn := "null" + c.Name
-			claimed[nullFn] = true
-			b.p("pub func %s() -> %s {", nullFn, c.Name)
+			b.p("pub func %s.null() -> %s {", c.Name, c.Name)
 			b.p("    return %s { h: rt.nullHandle() };", c.Name)
 			b.p("}")
 			b.p("pub func isNull(self: %s) -> bool {", c.Name)
@@ -393,16 +405,17 @@ func (g *Gen) emitLumenTypes(m *Module, b *buf) {
 // ---- <pkg>/<class_lower>.lm ------------------------------------------------
 
 type lmClassCtx struct {
-	g         *Gen
-	m         *Module
-	c         *Class
-	typeDeps  map[string]bool
-	needPtr   bool
-	needFfi   bool
-	externs   []string
-	extSeen   map[string]bool
-	usedFns   map[string]bool
-	body      buf
+	g             *Gen
+	m             *Module
+	c             *Class
+	typeDeps      map[string]bool
+	needPtr       bool
+	needFfi       bool
+	externs       []string
+	extSeen       map[string]bool
+	usedFns       map[string]bool
+	usedStaticFns map[string]bool
+	body          buf
 }
 
 func (lc *lmClassCtx) refClass(cls *Class) string {
@@ -428,6 +441,21 @@ func (lc *lmClassCtx) claimFn(base string) string {
 		cand := fmt.Sprintf("%s%d", name, i)
 		if !lc.usedFns[cand] {
 			lc.usedFns[cand] = true
+			return cand
+		}
+	}
+}
+
+func (lc *lmClassCtx) claimStaticFn(base string) string {
+	name := lmFnIdent(base)
+	if !lc.usedStaticFns[name] {
+		lc.usedStaticFns[name] = true
+		return name
+	}
+	for i := 2; ; i++ {
+		cand := fmt.Sprintf("%s%d", name, i)
+		if !lc.usedStaticFns[cand] {
+			lc.usedStaticFns[cand] = true
 			return cand
 		}
 	}
@@ -689,7 +717,7 @@ func (lc *lmClassCtx) emitConvInArg(c *conv, pname, ctx string, isInOut bool) (p
 			fmt.Sprintf("var %s = List.new!(ffi.CString)();", cVar),
 			fmt.Sprintf("var %s = List.new!(*const u8)();", pVar),
 			fmt.Sprintf("for _i in 0usize..%s.len() {", pname),
-			fmt.Sprintf("    let _cs = ffi.cstringNew(%s[_i]).orPanic(\"interior NUL in string array\");", pname),
+			fmt.Sprintf("    let _cs = ffi.CString.new(%s[_i]).orPanic(\"interior NUL in string array\");", pname),
 			fmt.Sprintf("    %s.push(_cs.asPtr());", pVar),
 			fmt.Sprintf("    %s.push(_cs);", cVar),
 			"}",
@@ -849,9 +877,18 @@ func (lc *lmClassCtx) emitLumenMethod(mm *Method, isCtor, isStatic, isSubCtor bo
 	lc.addExtern(fmt.Sprintf("func %s(%s)%s;", cFuncName, strings.Join(extParams, ", "), extRet), cFuncName)
 
 	// Public function signature
-	fnName := lc.claimFn(customFnName)
+	isQual := isCtor || isStatic || isSubCtor
+	var fnName string
+	switch {
+	case isCtor || isSubCtor:
+		fnName = lc.claimStaticFn(lmCtorName(c.Name, customFnName))
+	case isStatic:
+		fnName = lc.claimStaticFn(lmStaticName(c.Name, customFnName))
+	default:
+		fnName = lc.claimFn(customFnName)
+	}
 	var pubParams []string
-	if !isCtor && !isStatic && !isSubCtor {
+	if !isQual {
 		if isVal {
 			if mm.IR.Const {
 				pubParams = append(pubParams, "self: in "+selfT)
@@ -919,7 +956,11 @@ func (lc *lmClassCtx) emitLumenMethod(mm *Method, isCtor, isStatic, isSubCtor bo
 		}
 	}
 
-	lc.body.p("pub func %s(%s)%s {", fnName, strings.Join(pubParams, ", "), pubRet)
+	if isQual {
+		lc.body.p("pub func %s.%s(%s)%s {", c.Name, fnName, strings.Join(pubParams, ", "), pubRet)
+	} else {
+		lc.body.p("pub func %s(%s)%s {", fnName, strings.Join(pubParams, ", "), pubRet)
+	}
 	for _, s := range pre {
 		lc.body.p("    %s", s)
 	}
@@ -999,24 +1040,21 @@ func (lc *lmClassCtx) emitLumenMethod(mm *Method, isCtor, isStatic, isSubCtor bo
 
 func (g *Gen) emitLumenClass(m *Module, c *Class, b *buf) {
 	lc := &lmClassCtx{
-		g:        g,
-		m:        m,
-		c:        c,
-		typeDeps: map[string]bool{m.Pkg: true},
-		extSeen:  map[string]bool{},
-		usedFns:  map[string]bool{},
+		g:             g,
+		m:             m,
+		c:             c,
+		typeDeps:      map[string]bool{m.Pkg: true},
+		extSeen:       map[string]bool{},
+		usedFns:       map[string]bool{},
+		usedStaticFns: map[string]bool{},
 	}
 	selfT := lc.refClass(c)
 
-	// Re-export the class struct type and null helper.
-	lc.body.p("pub type %s = %s;", c.Name, selfT)
+	// Re-export the class struct type. Non-value handle classes inherit
+	// <Class>.null() through this alias from <pkg>_types.lm.
+	lc.body.p("pub type %s = %s;\n", c.Name, selfT)
 	if c.Kind != KindValue {
-		lc.usedFns["null"] = true
-		lc.body.p("pub func null() -> %s {", selfT)
-		lc.body.p("    return %s.null%s();", lmTypeMod(m), c.Name)
-		lc.body.p("}\n")
-	} else {
-		lc.body.p("")
+		lc.usedStaticFns["null"] = true
 	}
 
 	// Delete helper for QObject / KindPlain
@@ -1042,8 +1080,8 @@ func (g *Gen) emitLumenClass(m *Module, c *Class, b *buf) {
 		castC := "qt6c_" + c.Name + "_cast"
 		lc.addExtern(fmt.Sprintf("func %s(obj: *inout void) -> *inout void;", castC), castC)
 		qobjT := lc.refClass(g.classes["QObject"])
-		fn := lc.claimFn("castFromQObject")
-		lc.body.p("pub func %s(obj: %s) -> %s {", fn, qobjT, selfT)
+		fn := lc.claimStaticFn("castFromQObject")
+		lc.body.p("pub func %s.%s(obj: %s) -> %s {", c.Name, fn, qobjT, selfT)
 		lc.body.p("    let p = rt.usePtrOrNull(obj.h, %q);", c.Name+".castFromQObject")
 		lc.body.p("    let raw = unsafe(%s(p));", castC)
 		lc.body.p("    return %s { h: rt.wrapBorrowed(raw, true) };", selfT)
@@ -1052,8 +1090,8 @@ func (g *Gen) emitLumenClass(m *Module, c *Class, b *buf) {
 		castC := "qt6c_" + c.Name + "_cast"
 		lc.addExtern(fmt.Sprintf("func %s(obj: *inout void) -> *inout void;", castC), castC)
 		qevT := lc.refClass(g.classes["QEvent"])
-		fn := lc.claimFn("castFromQEvent")
-		lc.body.p("pub func %s(obj: %s) -> %s {", fn, qevT, selfT)
+		fn := lc.claimStaticFn("castFromQEvent")
+		lc.body.p("pub func %s.%s(obj: %s) -> %s {", c.Name, fn, qevT, selfT)
 		lc.body.p("    let p = rt.usePtrOrNull(obj.h, %q);", c.Name+".castFromQEvent")
 		lc.body.p("    let raw = unsafe(%s(p));", castC)
 		lc.body.p("    return %s { h: rt.wrapBorrowed(raw, false) };", selfT)
@@ -1062,8 +1100,8 @@ func (g *Gen) emitLumenClass(m *Module, c *Class, b *buf) {
 		castC := "qt6c_" + c.Name + "_cast"
 		lc.addExtern(fmt.Sprintf("func %s(obj: *inout void) -> *inout void;", castC), castC)
 		rootT := lc.refClass(c.Root)
-		fn := lc.claimFn("castFrom" + c.Root.Name)
-		lc.body.p("pub func %s(obj: in %s) -> %s {", fn, rootT, selfT)
+		fn := lc.claimStaticFn("castFrom" + c.Root.Name)
+		lc.body.p("pub func %s.%s(obj: in %s) -> %s {", c.Name, fn, rootT, selfT)
 		lc.body.p("    let raw = unsafe(%s(obj.raw));", castC)
 		lc.body.p("    return %s { raw: raw };", selfT)
 		lc.body.p("}\n")

@@ -112,6 +112,31 @@ func TestLumenIdentifiers(t *testing.T) {
 	if got := lmParamIdent("width", 0); got != "width" {
 		t.Errorf("lmParamIdent('width', 0) = %q, want width", got)
 	}
+
+	ctorCases := [][3]string{
+		{"QPushButton", "NewQPushButton", "new"},
+		{"QPushButton", "NewQPushButtonWithText", "newWithText"},
+		{"QPushButton", "NewQPushButtonWith", "newWith"},
+		{"QDateTime", "NewQDateTimeIn", "newIn"},
+		{"QDir", "NewQDirFull", "newFull"},
+	}
+	for _, tc := range ctorCases {
+		if got := lmFnIdent(lmCtorName(tc[0], tc[1])); got != tc[2] {
+			t.Errorf("lmFnIdent(lmCtorName(%q, %q)) = %q, want %q", tc[0], tc[1], got, tc[2])
+		}
+	}
+
+	staticCases := [][3]string{
+		{"QApplication", "QApplicationExec", "exec"},
+		{"QApplication", "QApplicationFontFor", "fontFor"},
+		{"QDir", "QDirMatch", "match_"},
+		{"QBitArray", "QBitArrayFromBits", "fromBits"},
+	}
+	for _, tc := range staticCases {
+		if got := lmFnIdent(lmStaticName(tc[0], tc[1])); got != tc[2] {
+			t.Errorf("lmFnIdent(lmStaticName(%q, %q)) = %q, want %q", tc[0], tc[1], got, tc[2])
+		}
+	}
 }
 
 func TestVirtSlotNames(t *testing.T) {
@@ -374,7 +399,8 @@ func TestExternalGeneratorsFullSuite(t *testing.T) {
 	// Lumen hygiene: no duplicate declarations, all referenced imports present, no qute_ leaks.
 	t.Run("LumenFileHygiene", func(t *testing.T) {
 		quteLeak := regexp.MustCompile(`\bqute_[A-Za-z0-9_]+\b`)
-		pubDeclRe := regexp.MustCompile(`(?m)^pub (?:func|struct|type|const) ([A-Za-z_][A-Za-z0-9_]*)`)
+		pubDeclRe := regexp.MustCompile(`(?m)^pub (?:func|struct|type|const) ([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)`)
+		pubFuncRe := regexp.MustCompile(`(?m)^pub func ([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)\(([^)]*)\)`)
 		typesModRefRe := regexp.MustCompile(`\b(qt[a-z]+_types)\.`)
 		importRe := regexp.MustCompile(`(?m)^import ([^;]+);`)
 
@@ -445,6 +471,20 @@ func TestExternalGeneratorsFullSuite(t *testing.T) {
 						t.Errorf("%s/%s.lm duplicate pub declaration %q", m.Pkg, strings.ToLower(c.Name), dm[1])
 					}
 					seenFn[dm[1]] = true
+				}
+				for _, fm := range pubFuncRe.FindAllStringSubmatch(cs, -1) {
+					fnName, params := fm[1], strings.TrimSpace(fm[2])
+					hasSelf := strings.HasPrefix(params, "self:")
+					if owner, _, isQual := strings.Cut(fnName, "."); isQual {
+						if owner != c.Name {
+							t.Errorf("%s/%s.lm type-qualified func %q has wrong owner (want %s)", m.Pkg, strings.ToLower(c.Name), fnName, c.Name)
+						}
+						if hasSelf {
+							t.Errorf("%s/%s.lm type-qualified func %q illegally declares self", m.Pkg, strings.ToLower(c.Name), fnName)
+						}
+					} else if !hasSelf {
+						t.Errorf("%s/%s.lm flat func %q does not take self (should be type-qualified)", m.Pkg, strings.ToLower(c.Name), fnName)
+					}
 				}
 			}
 		}
@@ -576,19 +616,42 @@ func TestCLumenLifecycleAndCasts(t *testing.T) {
 		t.Error("qwidget.lm missing asQPaintDevice secondary upcast")
 	}
 
-	// QObject downcast + upcast + delete + virtual override: QPushButton.
+	// QObject downcast + upcast + delete + virtual override + static ctors: QPushButton.
+	if !strings.Contains(wTypesStr, "pub func QPushButton.null() -> QPushButton") {
+		t.Error("qtwidgets_types.lm missing QPushButton.null static constructor")
+	}
+	if strings.Contains(wTypesStr, "pub func nullQPushButton(") {
+		t.Error("qtwidgets_types.lm still emitted legacy nullQPushButton")
+	}
 	var pbLm buf
 	g.emitLumenClass(g.byName["QtWidgets"], class(t, "QPushButton"), &pbLm)
 	pbStr := pbLm.String()
+	if strings.Contains(pbStr, "pub func null()") {
+		t.Error("qpushbutton.lm should inherit QPushButton.null() via alias rather than emitting flat null()")
+	}
 	for _, want := range []string{
 		"pub func delete(self: qtwidgets_types.QPushButton) -> bool",
-		"pub func castFromQObject(obj: qtcore_types.QObject) -> qtwidgets_types.QPushButton",
+		"pub func QPushButton.castFromQObject(obj: qtcore_types.QObject) -> qtwidgets_types.QPushButton",
+		"pub func QPushButton.new(parent: qtwidgets_types.QWidget) -> qtwidgets_types.QPushButton",
+		"pub func QPushButton.newWithText(",
+		"pub func QPushButton.newWith(",
 		"pub func overrideInitStyleOption(",
 		"pub func superInitStyleOption(",
 	} {
 		if !strings.Contains(pbStr, want) {
 			t.Errorf("qpushbutton.lm missing %q", want)
 		}
+	}
+	// Static methods on handle and value classes (including keyword escaping).
+	var appLm buf
+	g.emitLumenClass(g.byName["QtWidgets"], class(t, "QApplication"), &appLm)
+	if !strings.Contains(appLm.String(), "pub func QApplication.exec() -> i32") {
+		t.Error("qapplication.lm missing QApplication.exec static method")
+	}
+	var dirLm buf
+	g.emitLumenClass(g.byName["QtCore"], class(t, "QDir"), &dirLm)
+	if !strings.Contains(dirLm.String(), "pub func QDir.match_(") {
+		t.Error("qdir.lm missing QDir.match_ static method with keyword escaping")
 	}
 	// Signal binding on QAbstractButton.
 	var abLm buf
@@ -606,8 +669,8 @@ func TestCLumenLifecycleAndCasts(t *testing.T) {
 	// QEvent subclass downcast: QMouseEvent.
 	var meLm buf
 	g.emitLumenClass(g.byName["QtGui"], class(t, "QMouseEvent"), &meLm)
-	if !strings.Contains(meLm.String(), "pub func castFromQEvent(obj: qtcore_types.QEvent) -> qtgui_types.QMouseEvent") {
-		t.Error("qmouseevent.lm missing castFromQEvent")
+	if !strings.Contains(meLm.String(), "pub func QMouseEvent.castFromQEvent(obj: qtcore_types.QEvent) -> qtgui_types.QMouseEvent") {
+		t.Error("qmouseevent.lm missing QMouseEvent.castFromQEvent")
 	}
 }
 
@@ -674,6 +737,25 @@ func TestCLumenSpecialShapes(t *testing.T) {
 	g.emitLumenTypes(fakeMod, &fl)
 	if !strings.Contains(fl.String(), "pub const MinTestMinVal: i64 = -9223372036854775807i64 - 1i64;") {
 		t.Errorf("Lumen types did not format INT64_MIN safely:\n%s", fl.String())
+	}
+
+	// kStrArray argument marshaling must use ffi.CString.new (static constructor).
+	lc := &lmClassCtx{
+		g:             g,
+		m:             g.byName["QtGui"],
+		c:             class(t, "QPixmap"),
+		typeDeps:      map[string]bool{"qtgui": true},
+		extSeen:       map[string]bool{},
+		usedFns:       map[string]bool{},
+		usedStaticFns: map[string]bool{},
+	}
+	pre, _, _ := lc.emitConvInArg(&conv{k: kStrArray}, "xpm", "QPixmap.new", false)
+	preJoined := strings.Join(pre, "\n")
+	if !strings.Contains(preJoined, "ffi.CString.new(") {
+		t.Errorf("kStrArray marshaling did not use ffi.CString.new:\n%s", preJoined)
+	}
+	if strings.Contains(preJoined, "ffi.cstringNew(") {
+		t.Errorf("kStrArray marshaling still referenced removed ffi.cstringNew:\n%s", preJoined)
 	}
 }
 
